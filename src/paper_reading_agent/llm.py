@@ -1,63 +1,79 @@
-"""LLM client for making API calls to OpenAI-compatible endpoints and MCP servers."""
+"""LLM client - multi-provider routing, vision (api / mcp / skip), ping, and debug logging."""
 
 from __future__ import annotations
 
 import base64
-import json
 import logging
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 from openai import AsyncOpenAI
 
-from .config import LLMConfig, VisionMode
+from .config import LLMConfig, ProviderConfig, VisionMode
+from .debug import DebugLogger
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class PingResult:
+    provider_name: str
+    ok: bool
+    latency_ms: float | None = None
+    model_list: list[str] | None = None
+    error: str | None = None
 
 
 class LLMClient:
     """Unified async client for LLM text and vision calls.
 
-    Vision calls are routed based on ``config.vision_mode``:
-      - ``api``  → OpenAI-compatible chat completions with image content
-      - ``mcp``  → HTTP call to an MCP server's ``describe_image`` tool
-      - ``skip`` → not reached (VisionAgent short-circuits before calling)
+    When a :class:`DebugLogger` is attached, every ``complete()`` and
+    ``describe_image()`` call will automatically save its prompt and
+    response to disk.
     """
 
-    def __init__(self, config: LLMConfig) -> None:
+    def __init__(self, config: LLMConfig, debug: DebugLogger | None = None) -> None:
         self.config = config
-        self._text_client = AsyncOpenAI(
-            api_key=config.text_api_key or "dummy",
-            base_url=config.text_base_url,
-        )
-        # Vision client is only needed for the API path
-        self._vision_client: AsyncOpenAI | None = None
-        if config.vision_mode == VisionMode.API:
-            self._vision_client = AsyncOpenAI(
-                api_key=config.vision_api_key or "dummy",
-                base_url=config.vision_base_url,
+        self.debug = debug
+        self._client_cache: dict[str, AsyncOpenAI] = {}
+
+    def _get_client(self, provider: ProviderConfig) -> AsyncOpenAI:
+        cache_key = (provider.api_key or "", provider.base_url or "")
+        if cache_key not in self._client_cache:
+            self._client_cache[cache_key] = AsyncOpenAI(
+                api_key=provider.api_key or "dummy",
+                base_url=provider.base_url,
             )
+        return self._client_cache[cache_key]
 
     # ------------------------------------------------------------------
     # Text completion
     # ------------------------------------------------------------------
 
-    async def complete(self, system: str, user: str, model: str | None = None) -> str:
+    async def complete(self, system: str, user: str, model_ref: str,
+                       debug_label: str = "") -> str:
         """Send a text completion request.
 
         Args:
             system: System prompt.
             user: User message content.
-            model: Override model name. Defaults to config.text_model.
-
-        Returns:
-            The assistant's response text.
+            model_ref: Model reference (e.g. ``openai/gpt-4o-mini``).
+            debug_label: Step directory name for debug logging (e.g. ``03_summary``).
         """
-        model = model or self.config.text_model
-        logger.debug("LLM complete request: model=%s, user_len=%d", model, len(user))
+        provider, model_name = self.config.resolve_model(model_ref)
+        client = self._get_client(provider)
 
-        response = await self._text_client.chat.completions.create(
-            model=model,
+        logger.debug("LLM complete: provider=%s, model=%s, user_len=%d",
+                     provider.base_url or "default", model_name, len(user))
+
+        # Save prompt
+        if self.debug and debug_label:
+            self.debug.save_prompt(debug_label, system, user, model_ref)
+
+        response = await client.chat.completions.create(
+            model=model_name,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -68,10 +84,15 @@ class LLMClient:
 
         content = response.choices[0].message.content or ""
         logger.debug("LLM complete response: len=%d", len(content))
+
+        # Save response
+        if self.debug and debug_label:
+            self.debug.save_response(debug_label, content)
+
         return content
 
     # ------------------------------------------------------------------
-    # Image description – API path
+    # Image description - API
     # ------------------------------------------------------------------
 
     async def describe_image_api(
@@ -79,73 +100,56 @@ class LLMClient:
         image_path: Path,
         prompt: str,
         caption: str = "",
-        model: str | None = None,
+        debug_label: str = "",
     ) -> str:
-        """Describe an image using an OpenAI-compatible vision API."""
-        if self._vision_client is None:
-            raise RuntimeError("Vision API client not initialised (no vision_api_key / vision_base_url)")
+        provider, model_name = self.config.resolve_model(self.config.vision_model)
+        client = self._get_client(provider)
 
-        model = model or self.config.vision_model
-        logger.info("Describing image via API: %s (model=%s)", image_path.name, model)
+        logger.info("Describing image via API: %s (model=%s)", image_path.name, model_name)
 
-        # Read and encode image
+        system_prompt = (
+            "You are an expert at describing figures from academic papers. "
+            "Provide a detailed, structured description that captures all key "
+            "visual elements, data trends, and relationships."
+        )
+
         image_data = image_path.read_bytes()
         image_b64 = base64.b64encode(image_data).decode("utf-8")
 
-        # Determine mime type from extension
         ext = image_path.suffix.lower()
         mime_map = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".gif": "image/gif",
-            ".webp": "image/webp",
-            ".pdf": "application/pdf",
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf",
         }
         mime_type = mime_map.get(ext, "image/png")
 
-        user_content: list[dict] = [
-            {"type": "text", "text": prompt},
-        ]
+        user_content: list[dict] = [{"type": "text", "text": prompt}]
 
-        # For PDF images, we skip inline embedding (most vision models don't support it)
         if mime_type != "application/pdf":
-            user_content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:{mime_type};base64,{image_b64}",
-                        "detail": "high",
-                    },
-                }
-            )
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime_type};base64,{image_b64}", "detail": "high"},
+            })
         else:
-            user_content.append(
-                {
-                    "type": "text",
-                    "text": f"[Note: The figure is in PDF format at {image_path.name}. "
-                    "Please describe based on the caption and context.]",
-                }
-            )
+            user_content.append({
+                "type": "text",
+                "text": f"[Note: Figure is PDF at {image_path.name}. Describe from caption/context.]",
+            })
 
         if caption:
-            user_content.append(
-                {"type": "text", "text": f"Figure caption: {caption}"}
-            )
+            user_content.append({"type": "text", "text": f"Figure caption: {caption}"})
 
-        response = await self._vision_client.chat.completions.create(
-            model=model,
+        # Debug: save prompt (text-only representation)
+        if self.debug and debug_label:
+            user_text = f"{prompt}\n\n[Image: {image_path.name} ({mime_type})]"
+            if caption:
+                user_text += f"\nCaption: {caption}"
+            self.debug.save_prompt(debug_label, system_prompt, user_text, self.config.vision_model)
+
+        response = await client.chat.completions.create(
+            model=model_name,
             messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an expert at describing figures from academic papers. "
-                        "Provide a detailed, structured description of the figure that "
-                        "captures all key visual elements, data trends, and relationships. "
-                        "Your description should allow a reader to understand the figure "
-                        "without seeing it."
-                    ),
-                },
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
             temperature=self.config.temperature,
@@ -153,11 +157,15 @@ class LLMClient:
         )
 
         content = response.choices[0].message.content or ""
-        logger.info("API image description generated: len=%d", len(content))
+        logger.info("API image description: len=%d", len(content))
+
+        if self.debug and debug_label:
+            self.debug.save_response(debug_label, content)
+
         return content
 
     # ------------------------------------------------------------------
-    # Image description – MCP path
+    # Image description - MCP
     # ------------------------------------------------------------------
 
     async def describe_image_mcp(
@@ -165,35 +173,20 @@ class LLMClient:
         image_path: Path,
         prompt: str,
         caption: str = "",
+        debug_label: str = "",
     ) -> str:
-        """Describe an image by calling an MCP server tool.
-
-        The MCP server must expose a tool (by default ``describe_image``)
-        that accepts the following JSON arguments::
-
-            {
-                "image_path": "/absolute/path/to/image.png",
-                "prompt": "...",
-                "caption": "..."
-            }
-
-        and returns a plain-text description as the tool result.
-
-        Communication uses the MCP HTTP transport (POST to the server URL
-        with a JSON-RPC style ``tools/call`` payload).
-        """
         mcp = self.config.mcp
         if not mcp.server_url:
-            raise RuntimeError("MCP server URL not configured (set mcp_server_url)")
+            raise RuntimeError("MCP server URL not configured")
 
-        logger.info(
-            "Describing image via MCP: %s (server=%s, tool=%s)",
-            image_path.name,
-            mcp.server_url,
-            mcp.tool_name,
-        )
+        logger.info("Describing image via MCP: %s (server=%s)", image_path.name, mcp.server_url)
 
-        # Build the MCP tools/call request payload
+        if self.debug and debug_label:
+            user_text = f"{prompt}\n\n[Image: {image_path.name}]"
+            if caption:
+                user_text += f"\nCaption: {caption}"
+            self.debug.save_prompt(debug_label, "MCP describe_image", user_text, "mcp")
+
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -210,35 +203,31 @@ class LLMClient:
 
         async with httpx.AsyncClient(timeout=mcp.timeout) as client:
             response = await client.post(
-                mcp.server_url,
-                json=payload,
+                mcp.server_url, json=payload,
                 headers={"Content-Type": "application/json"},
             )
             response.raise_for_status()
             result = response.json()
 
-        # Parse MCP response – the tool result is in result.result.content[0].text
-        # (standard MCP HTTP transport response shape)
         try:
             content_list = result.get("result", {}).get("content", [])
             if content_list and isinstance(content_list, list):
                 description = content_list[0].get("text", "")
             else:
-                # Fallback: some MCP implementations return the result directly
                 description = str(result.get("result", ""))
         except (KeyError, IndexError, TypeError):
-            logger.warning("Unexpected MCP response shape: %s", result)
             description = str(result.get("result", ""))
 
         if not description:
-            logger.warning("MCP returned empty description for %s", image_path.name)
-            description = f"[MCP returned empty description] Caption: {caption}" if caption else "[MCP returned empty description]"
+            description = f"[MCP empty] Caption: {caption}" if caption else "[MCP empty]"
 
-        logger.info("MCP image description generated: len=%d", len(description))
+        if self.debug and debug_label:
+            self.debug.save_response(debug_label, description)
+
         return description
 
     # ------------------------------------------------------------------
-    # Unified describe_image entry point
+    # Unified describe_image
     # ------------------------------------------------------------------
 
     async def describe_image(
@@ -246,20 +235,79 @@ class LLMClient:
         image_path: Path,
         prompt: str,
         caption: str = "",
-        model: str | None = None,
+        debug_label: str = "",
     ) -> str:
-        """Describe an image using the configured vision mode.
-
-        Routes to the appropriate backend based on ``config.effective_vision_mode``.
-        """
         mode = self.config.effective_vision_mode
-
         if mode == VisionMode.API:
-            return await self.describe_image_api(image_path, prompt, caption, model)
+            return await self.describe_image_api(image_path, prompt, caption, debug_label)
         elif mode == VisionMode.MCP:
-            return await self.describe_image_mcp(image_path, prompt, caption)
+            return await self.describe_image_mcp(image_path, prompt, caption, debug_label)
         else:
-            raise RuntimeError(
-                "describe_image() called with vision_mode=skip. "
-                "The caller should have short-circuited before reaching here."
+            raise RuntimeError("describe_image() called with vision_mode=skip")
+
+    # ------------------------------------------------------------------
+    # Ping
+    # ------------------------------------------------------------------
+
+    async def ping_provider(self, provider_name: str, provider: ProviderConfig) -> PingResult:
+        if not provider.is_configured:
+            return PingResult(provider_name=provider_name, ok=False,
+                              error="Not configured (missing api_key / base_url)")
+
+        client = self._get_client(provider)
+
+        try:
+            t0 = time.monotonic()
+            models_page = await client.models.list()
+            latency = (time.monotonic() - t0) * 1000
+            model_ids = [m.id for m in models_page.data[:20]]
+            return PingResult(provider_name=provider_name, ok=True,
+                              latency_ms=round(latency, 0), model_list=model_ids)
+        except Exception as e:
+            logger.debug("models.list() failed for %s: %s", provider_name, e)
+
+        try:
+            t0 = time.monotonic()
+            await client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=1,
             )
+            latency = (time.monotonic() - t0) * 1000
+            return PingResult(provider_name=provider_name, ok=True,
+                              latency_ms=round(latency, 0))
+        except Exception as e:
+            return PingResult(provider_name=provider_name, ok=False, error=str(e))
+
+    async def ping_all(self) -> list[PingResult]:
+        import asyncio
+        if not self.config.providers:
+            try:
+                provider, _ = self.config.resolve_model("gpt-4o-mini")
+                return [await self.ping_provider("(env)", provider)]
+            except ValueError:
+                return []
+        tasks = [self.ping_provider(n, p) for n, p in self.config.providers.items()]
+        return list(await asyncio.gather(*tasks))
+
+    async def ping_mcp(self) -> PingResult:
+        mcp = self.config.mcp
+        if not mcp.server_url:
+            return PingResult(provider_name="mcp", ok=False, error="MCP server URL not configured")
+        try:
+            t0 = time.monotonic()
+            async with httpx.AsyncClient(timeout=10) as client:
+                payload = {
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05", "capabilities": {},
+                        "clientInfo": {"name": "paper-reading-agent", "version": "0.1.0"},
+                    },
+                }
+                resp = await client.post(mcp.server_url, json=payload,
+                                         headers={"Content-Type": "application/json"})
+                resp.raise_for_status()
+            latency = (time.monotonic() - t0) * 1000
+            return PingResult(provider_name="mcp", ok=True, latency_ms=round(latency, 0))
+        except Exception as e:
+            return PingResult(provider_name="mcp", ok=False, error=str(e))

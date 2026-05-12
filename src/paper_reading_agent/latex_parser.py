@@ -16,6 +16,16 @@ SECTION_RE = re.compile(
 )
 TITLE_RE = re.compile(r"\\title\*?\s*\{")
 AUTHOR_RE = re.compile(r"\\author\*?\s*\{")
+# Conference-specific title commands (ICML, NeurIPS, ICLR, etc.)
+CONF_TITLE_RE = re.compile(
+    r"\\(?:icmltitle|neuripstitle|NeurIPSTitle|iclrtitle|aaaititle"
+    r"|cvprPaperTitle|acltitle|emnlptitle)\s*\{"
+)
+# Conference-specific author commands: \icmlauthor{Name}{affil}, \neuripsauthor{Name}{affil}, ...
+CONF_AUTHOR_RE = re.compile(
+    r"\\(?:icmlauthor|neuripsauthor|NeurIPSauthor|iclrauthor|aaaiuthor"
+    r"|cvprauthor|aclauthor|emnlpauthor)\s*\{"
+)
 ABSTRACT_RE = re.compile(r"\\begin\{abstract\}")
 FIGURE_BEGIN_RE = re.compile(r"\\begin\{figure\*?\}")
 FIGURE_END_RE = re.compile(r"\\end\{figure\*?\}")
@@ -76,6 +86,51 @@ def _strip_commands(text: str, commands: set[str]) -> str:
     for cmd in commands:
         pattern = re.compile(r"\\" + re.escape(cmd) + r"\s*(?:\[[^\]]*\])?\s*\{[^}]*\}")
         text = pattern.sub("", text)
+    return text
+
+
+# Patterns for simple macro definitions that expand to plain text:
+#   \def\macroname{replacement}        — note: no args (#1 etc.)
+#   \newcommand{\macroname}{replacement}
+#   \newcommand{\macroname}[n]{replacement}  — only handled when n==0
+_DEF_RE = re.compile(r"\\def\s*\\([a-zA-Z]+)\s*\{([^}]*)\}")
+_NEWCMD_RE = re.compile(
+    r"\\(?:re)?newcommand\s*\{\\([a-zA-Z]+)\}"
+    r"(?:\s*\[(\d+)\])?\s*\{([^}]*)\}"
+)
+
+
+def _expand_simple_macros(text: str) -> str:
+    """Expand simple parameterless macros defined with \\def or \\newcommand.
+
+    Only expands macros whose replacement text contains no ``#n`` parameters.
+    Strips trailing ``\\xspace`` from replacements.
+    """
+    macros: dict[str, str] = {}
+
+    for match in _DEF_RE.finditer(text):
+        name, replacement = match.group(1), match.group(2)
+        if "#" not in replacement:
+            macros[name] = replacement.replace("\\xspace", "").strip()
+
+    for match in _NEWCMD_RE.finditer(text):
+        name, nargs, replacement = match.group(1), match.group(2), match.group(3)
+        if (nargs is None or nargs == "0") and "#" not in replacement:
+            macros[name] = replacement.replace("\\xspace", "").strip()
+
+    if not macros:
+        return text
+
+    # Replace usage: \macroname{} or \macroname followed by space/punct/end
+    for name, value in macros.items():
+        if not value:
+            continue
+        # Use lambda repl to avoid regex backreference interpretation of value
+        # \macroname{} → value
+        text = re.sub(r"\\" + re.escape(name) + r"\s*\{\}", lambda _m: value, text)
+        # \macroname followed by non-alpha → value (preserve the following char)
+        text = re.sub(r"\\" + re.escape(name) + r"(?=[^a-zA-Z])", lambda _m: value, text)
+
     return text
 
 
@@ -193,8 +248,10 @@ def _resolve_inputs(text: str, source_dir: Path, visited: set[str] | None = None
         visited.add(resolved)
 
         content = filepath.read_text(errors="ignore")
-        # Recursively resolve inputs in the included file
-        content = _resolve_inputs(content, filepath.parent, visited)
+        # Recursively resolve inputs — always use the original source_dir as
+        # base, because \input paths are relative to the project root, not the
+        # including file's directory.
+        content = _resolve_inputs(content, source_dir, visited)
         return content
 
     text = INPUT_RE.sub(replace_input, text)
@@ -203,30 +260,56 @@ def _resolve_inputs(text: str, source_dir: Path, visited: set[str] | None = None
 
 
 def _extract_title(text: str) -> str:
-    """Extract the \\title{...} content."""
+    """Extract the paper title.
+
+    Tries in order:
+      1. Standard ``\\title{...}``
+      2. Conference-specific (``\\icmltitle``, ``\\neuripstitle``, etc.)
+    """
+    # 1. Standard \title{...}
     match = TITLE_RE.search(text)
     if match:
         content, _ = _extract_brace_content(text, match.end() - 1)
         return _clean_latex_text(content)
+
+    # 2. Conference-specific title commands
+    match = CONF_TITLE_RE.search(text)
+    if match:
+        content, _ = _extract_brace_content(text, match.end() - 1)
+        return _clean_latex_text(content)
+
     return "Untitled Paper"
 
 
 def _extract_authors(text: str) -> list[str]:
-    """Extract author names from \\author{...}."""
+    """Extract author names.
+
+    Tries in order:
+      1. Standard ``\\author{...}``
+      2. Conference-specific per-author commands (``\\icmlauthor``, ``\\neuripsauthor``, etc.)
+    """
+    # 1. Standard \author{...}
     match = AUTHOR_RE.search(text)
-    if not match:
-        return ["Unknown"]
+    if match:
+        content, _ = _extract_brace_content(text, match.end() - 1)
+        authors = re.split(r"\\and", content)
+        result = []
+        for a in authors:
+            a = _clean_latex_text(a).strip()
+            if a:
+                result.append(a)
+        return result if result else ["Unknown"]
 
-    content, _ = _extract_brace_content(text, match.end() - 1)
+    # 2. Conference-specific per-author commands: \icmlauthor{Name}{affil}, etc.
+    authors: list[str] = []
+    for match in CONF_AUTHOR_RE.finditer(text):
+        # First brace group is the author name
+        name, _ = _extract_brace_content(text, match.end() - 1)
+        name = _clean_latex_text(name).strip()
+        if name:
+            authors.append(name)
 
-    # Simple extraction: split by \\and, clean up
-    authors = re.split(r"\\and", content)
-    result = []
-    for a in authors:
-        a = _clean_latex_text(a).strip()
-        if a:
-            result.append(a)
-    return result if result else ["Unknown"]
+    return authors if authors else ["Unknown"]
 
 
 def _extract_abstract(text: str) -> str:
@@ -456,6 +539,10 @@ def parse_latex(source_dir: Path, arxiv_id: str = "") -> Paper:
     # Strip comments
     full_text = _strip_comments(full_text)
 
+    # Expand simple macros (e.g. \def\method{Quest\xspace})
+    # Must happen before extracting title/authors so macro names are resolved.
+    full_text = _expand_simple_macros(full_text)
+
     # Extract metadata
     title = _extract_title(full_text)
     authors = _extract_authors(full_text)
@@ -481,6 +568,15 @@ def parse_latex(source_dir: Path, arxiv_id: str = "") -> Paper:
     for s in sections:
         if s.title.lower() in skip_titles:
             s.level = 99  # mark as appendix-level
+
+    # Deduplicate figures by id (LaTeX \input inlining can cause duplicates)
+    seen_ids: set[str] = set()
+    unique_figures: list[Figure] = []
+    for fig in figures:
+        if fig.id not in seen_ids:
+            seen_ids.add(fig.id)
+            unique_figures.append(fig)
+    figures = unique_figures
 
     logger.info(
         "Parsed paper: '%s' with %d sections and %d figures",

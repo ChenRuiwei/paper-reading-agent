@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
+import time
 from pathlib import Path
 
 from .agents import FinalAgent, SectionAgent, SummaryAgent, VisionAgent
 from .config import PipelineConfig, VisionMode
+from .debug import DebugLogger
 from .fetcher import ArxivFetcher, FetchResult
 from .latex_parser import parse_latex
 from .llm import LLMClient
@@ -25,80 +26,127 @@ class Pipeline:
     Workflow:
     1. Fetch paper source from arxiv (LaTeX preferred, PDF fallback)
     2. Parse the paper into structured sections and figures
-    3. Generate overall paper summary
-    4. Describe figures using vision model (parallel) — with fallback chain
-    5. Summarize each section using text model (parallel, with context)
-    6. Assemble final markdown document
+    3. Generate overall paper summary (summary_model)
+    4. Describe figures using vision model (parallel)
+    5. Summarize each section using text model (parallel, section_model)
+    6. Assemble final markdown document (final_model)
     """
 
     def __init__(self, config: PipelineConfig | None = None) -> None:
         self.config = config or PipelineConfig.from_env()
-        self.llm = LLMClient(self.config.llm)
-        self.fetcher = ArxivFetcher(self.config.fetcher)
 
-        # Resolve effective vision mode (with fallback chain)
+        # Debug logger (None when debug mode is off)
+        self.debug: DebugLogger | None = None
+
         self.effective_vision_mode = self.config.llm.effective_vision_mode
 
-        # Initialize agents
-        self.summary_agent = SummaryAgent(self.llm)
-        self.section_agent = SectionAgent(self.llm)
-        self.vision_agent = VisionAgent(self.llm, vision_mode=self.effective_vision_mode)
-        self.final_agent = FinalAgent(self.llm)
+        # LLM client created lazily in run() once we know arxiv_id for debug dir
+        self._llm: LLMClient | None = None
+        self._fetcher = ArxivFetcher(self.config.fetcher)
+
+        # Agents created lazily alongside LLM client
+        self._summary_agent: SummaryAgent | None = None
+        self._section_agent: SectionAgent | None = None
+        self._vision_agent: VisionAgent | None = None
+        self._final_agent: FinalAgent | None = None
+
+    def _init_agents(self, arxiv_id: str) -> None:
+        """Initialise LLM client + agents. Creates DebugLogger if debug mode is on."""
+        if self.config.debug:
+            self.debug = DebugLogger(self.config.debug_dir, arxiv_id)
+            logger.info("Debug mode ON — artefacts saved to %s", self.debug.base_dir)
+
+        self._llm = LLMClient(self.config.llm, debug=self.debug)
+
+        llm_cfg = self.config.llm
+        self._summary_agent = SummaryAgent(self._llm, model_ref=llm_cfg.summary_model, language=self.config.language)
+        self._section_agent = SectionAgent(self._llm, model_ref=llm_cfg.section_model, language=self.config.language)
+        self._vision_agent = VisionAgent(self._llm, vision_mode=self.effective_vision_mode, language=self.config.language)
+        self._final_agent = FinalAgent(self._llm, model_ref=llm_cfg.final_model, language=self.config.language)
 
     async def run(self, arxiv_id: str) -> PipelineResult:
-        """Run the full pipeline on an arxiv paper.
+        pipeline_start = time.monotonic()
 
-        Args:
-            arxiv_id: Arxiv paper ID (e.g., "2301.01234" or full URL).
-
-        Returns:
-            PipelineResult with the paper data and generated markdown.
-        """
         logger.info("=" * 60)
         logger.info("Starting pipeline for arxiv paper: %s", arxiv_id)
         logger.info("=" * 60)
 
-        # Print effective vision mode (with fallback warning if different from configured)
+        self._init_agents(arxiv_id)
+        dbg = self.debug
+
         self._report_vision_mode()
 
-        # Step 1: Fetch the paper
-        logger.info("[Step 1/6] Fetching paper from arxiv...")
-        fetch_result = await self.fetcher.fetch(arxiv_id)
+        # Step 1: Fetch
+        dbg.tick("01_fetch") if dbg else None
+        logger.info("[Step 1/5] Fetching paper from arxiv...")
+        fetch_result = await self._fetcher.fetch(arxiv_id)
+        dbg.tock("01_fetch") if dbg else 0
 
-        # Step 2: Parse the paper
-        logger.info("[Step 2/6] Parsing paper structure...")
+        if dbg:
+            dbg.save_fetch_info(
+                fetch_result.arxiv_id,
+                fetch_result.has_latex,
+                fetch_result.has_pdf,
+                str(fetch_result.source_dir) if fetch_result.source_dir else None,
+                str(fetch_result.pdf_path) if fetch_result.pdf_path else None,
+            )
+
+        # Step 2: Parse (use cached parsed paper in debug mode if available)
+        dbg.tick("02_parse") if dbg else None
+        logger.info("[Step 2/5] Parsing paper structure...")
         paper = self._parse_paper(fetch_result)
+        dbg.tock("02_parse") if dbg else 0
 
-        # Step 3: Generate overall summary
+        if dbg:
+            dbg.save_parsed_paper(paper)
+
+        # Step 3: Summary
+        dbg.tick("03_summary") if dbg else None
         logger.info("[Step 3/6] Generating overall paper summary...")
-        paper.overall_summary = await self.summary_agent.run(paper)
+        paper.overall_summary = await self._summary_agent.run(paper)
+        dbg.tock("03_summary", detail=self.config.llm.summary_model) if dbg else 0
 
-        # Step 4: Describe figures with vision model (parallel)
+        # Step 4: Vision
         vision_label = self.effective_vision_mode.value
-        logger.info(
-            "[Step 4/6] Describing %d figures (vision mode: %s)...",
-            len(paper.figures),
-            vision_label,
-        )
+        dbg.tick("04_vision") if dbg else None
+        logger.info("[Step 4/6] Describing %d figures (vision mode: %s)...",
+                     len(paper.figures), vision_label)
         await self._describe_figures(paper)
+        dbg.tock("04_vision", detail=vision_label) if dbg else 0
 
-        # Step 5: Summarize each section (parallel, with context)
-        main_sections = [s for s in paper.sections if s.level <= 99]
-        logger.info("[Step 5/6] Summarizing %d sections...", len(main_sections))
+        # Step 5: Sections (chapter-level only, parallel with semaphore)
+        chapter_sections = [s for s in paper.sections if s.level == 1]
+        dbg.tick("05_sections") if dbg else None
+        logger.info("[Step 5/6] Summarizing %d chapters...", len(chapter_sections))
         await self._summarize_sections(paper)
+        dbg.tock("05_sections", detail=f"{len(chapter_sections)} chapters") if dbg else 0
 
-        # Step 6: Assemble final document
+        # Step 6: Final — build image_map first so LLM can insert ![caption](path)
+        image_map = self._build_image_map(paper) if self.config.include_images else {}
+        dbg.tick("06_final") if dbg else None
         logger.info("[Step 6/6] Assembling final markdown document...")
-        raw_markdown = await self.final_agent.run(paper)
+        raw_markdown = await self._final_agent.run(paper, image_map=image_map)
+        dbg.tock("05_final", detail=self.config.llm.final_model) if dbg else 0
 
-        # Post-process: insert actual images into the markdown
-        markdown = generate_markdown(paper, raw_markdown, self.config)
-
-        # Save output
+        markdown = generate_markdown(paper, raw_markdown)
         output_path = self._save_output(paper, markdown)
+
+        # In debug mode, also copy output into the debug directory
+        if dbg:
+            self._copy_output_to_debug(paper, markdown, output_path)
+
+        # Timing report
+        total_ms = (time.monotonic() - pipeline_start) * 1000
+        if dbg:
+            dbg.write_timing_report()
+            logger.info("Debug artefacts saved to: %s", dbg.base_dir)
 
         logger.info("=" * 60)
         logger.info("Pipeline complete! Output: %s", output_path)
+        if dbg:
+            total = dbg.total_ms
+            total_str = f"{total:.0f}ms" if total < 1000 else f"{total/1000:.2f}s"
+            logger.info("Total time: %s", total_str)
         logger.info("=" * 60)
 
         return PipelineResult(
@@ -112,54 +160,40 @@ class Pipeline:
     # ------------------------------------------------------------------
 
     def _report_vision_mode(self) -> None:
-        """Print the effective vision mode and warn on fallbacks."""
         configured = self.config.llm.vision_mode
         effective = self.effective_vision_mode
 
         if effective == VisionMode.SKIP:
-            if configured == VisionMode.API:
+            if configured != VisionMode.SKIP:
                 logger.warning(
-                    "⚠ No vision API key/base_url configured (vision_mode=api). "
-                    "Fell back to vision_mode=skip. "
-                    "Figures will only have captions — no visual understanding.\n"
-                    "To fix: set vision_api_key / vision_base_url, or configure an "
-                    "MCP server (vision_mode=mcp + mcp_server_url)."
-                )
-            elif configured == VisionMode.MCP:
-                logger.warning(
-                    "⚠ No MCP server URL configured (vision_mode=mcp). "
-                    "Fell back to vision_mode=skip. "
-                    "Figures will only have captions — no visual understanding.\n"
-                    "To fix: set mcp_server_url, or configure a vision API "
-                    "(vision_mode=api + vision_api_key)."
+                    "⚠ No vision provider/MCP configured (vision_mode=%s). "
+                    "Fell back to skip. Figures will only have captions.",
+                    configured.value,
                 )
             else:
-                logger.info(
-                    "Vision mode: skip — figures will have captions only. "
-                    "No vision model will be used."
-                )
+                logger.info("Vision mode: skip — captions only.")
         elif effective == VisionMode.MCP and configured == VisionMode.API:
             logger.warning(
-                "⚠ No vision API key/base_url configured (vision_mode=api). "
-                "Fell back to MCP server at %s. "
-                "To use a vision API directly, set vision_api_key / vision_base_url.",
+                "⚠ No vision provider configured. Fell back to MCP at %s.",
                 self.config.llm.mcp.server_url,
             )
         elif effective == VisionMode.API and configured == VisionMode.MCP:
-            logger.warning(
-                "⚠ No MCP server URL configured (vision_mode=mcp). "
-                "Fell back to vision API. "
-                "To use MCP, set mcp_server_url.",
-            )
+            logger.warning("⚠ No MCP server configured. Fell back to vision API.")
         else:
             logger.info("Vision mode: %s", effective.value)
 
     # ------------------------------------------------------------------
-    # Paper parsing
+    # Paper parsing (with debug cache fast-path)
     # ------------------------------------------------------------------
 
     def _parse_paper(self, fetch_result: FetchResult) -> Paper:
-        """Parse the paper from fetch result, choosing the appropriate parser."""
+        # Debug fast-path: try loading cached parsed paper
+        if self.debug:
+            cached = self.debug.load_parsed_paper()
+            if cached is not None:
+                logger.info("Using cached parsed paper from debug dir (fast-path)")
+                return cached
+
         if fetch_result.has_latex:
             logger.info("Using LaTeX parser")
             return parse_latex(fetch_result.source_dir, fetch_result.arxiv_id)
@@ -174,44 +208,31 @@ class Pipeline:
     # ------------------------------------------------------------------
 
     async def _describe_figures(self, paper: Paper) -> None:
-        """Describe all figures in parallel using the configured vision mode."""
         if not paper.figures:
             logger.info("No figures found in paper")
             return
 
         if self.effective_vision_mode == VisionMode.SKIP:
-            # Fast path: assign caption-only placeholders without any API calls
             for fig in paper.figures:
-                fig.description = VisionAgent._caption_fallback(
-                    fig, reason="vision_mode=skip"
-                )
-            logger.info(
-                "Skipped image description (%d figures, captions only)",
-                len(paper.figures),
-            )
+                fig.description = VisionAgent._caption_fallback(fig, reason="vision_mode=skip")
+            logger.info("Skipped image description (%d figures, captions only)", len(paper.figures))
             return
 
-        # Create tasks for all figures with images
         tasks = []
-        task_figures: list[Figure] = []  # parallel list to map results back
+        task_figures: list[Figure] = []
 
         for fig in paper.figures:
             if fig.image_path and fig.image_path.exists():
-                tasks.append(self.vision_agent.run(fig))
+                tasks.append(self._vision_agent.run(fig))
                 task_figures.append(fig)
             else:
-                # No image file - use caption as fallback description
-                fig.description = VisionAgent._caption_fallback(
-                    fig, reason="image file not found"
-                )
+                fig.description = VisionAgent._caption_fallback(fig, reason="image file not found")
 
         if tasks:
             descriptions = await asyncio.gather(*tasks, return_exceptions=True)
             for fig, result in zip(task_figures, descriptions):
                 if isinstance(result, Exception):
-                    logger.error(
-                        "Failed to describe figure %s: %s", fig.id, result
-                    )
+                    logger.error("Failed to describe figure %s: %s", fig.id, result)
                     fig.description = VisionAgent._caption_fallback(
                         fig, reason=f"description failed: {result}"
                     )
@@ -223,49 +244,116 @@ class Pipeline:
     # ------------------------------------------------------------------
 
     async def _summarize_sections(self, paper: Paper) -> None:
-        """Summarize all main sections in parallel with bounded concurrency."""
-        main_sections = [s for s in paper.sections if s.level <= 99]
-        if not main_sections:
+        # Only summarize top-level chapters (level == 1).
+        # Level 1 sections already contain all subsection content from the parser.
+        chapter_sections = [s for s in paper.sections if s.level == 1]
+        if not chapter_sections:
             return
 
         semaphore = asyncio.Semaphore(self.config.llm.max_concurrent_sections)
 
         async def _summarize_with_limit(section: Section) -> None:
             async with semaphore:
-                section.summary = await self.section_agent.run(paper, section)
+                section.summary = await self._section_agent.run(paper, section)
 
-        tasks = [_summarize_with_limit(s) for s in main_sections]
+        tasks = [_summarize_with_limit(s) for s in chapter_sections]
         await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Check for failures
-        for section in main_sections:
+        for section in chapter_sections:
             if section.summary is None:
                 section.summary = f"[Summary generation failed for: {section.title}]"
+
+    # ------------------------------------------------------------------
+    # Image map (computed before FinalAgent so LLM can reference images)
+    # ------------------------------------------------------------------
+
+    def _build_image_map(self, paper: Paper) -> dict[str, Path]:
+        """Build figure_id -> relative output path mapping.
+
+        PDF images are mapped to .png since they will be converted in _save_output.
+        """
+        safe_id = paper.arxiv_id.replace("/", "_")
+        image_map: dict[str, Path] = {}
+        for fig in paper.figures:
+            if fig.image_path and fig.image_path.exists():
+                img_name = fig.image_path.name
+                if fig.image_path.suffix.lower() == ".pdf":
+                    img_name = fig.image_path.stem + ".png"
+                rel_path = Path(f"{safe_id}_images") / img_name
+                image_map[fig.id] = rel_path
+        return image_map
 
     # ------------------------------------------------------------------
     # Output
     # ------------------------------------------------------------------
 
     def _save_output(self, paper: Paper, markdown: str) -> Path:
-        """Save the markdown output to a file."""
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Create a filename-safe version of the arxiv ID
         safe_id = paper.arxiv_id.replace("/", "_")
         output_path = self.config.output_dir / f"{safe_id}_summary.md"
 
         output_path.write_text(markdown, encoding="utf-8")
         logger.info("Saved output to: %s", output_path)
 
-        # Also copy images to the output directory if configured
         if self.config.include_images:
             img_dir = self.config.output_dir / f"{safe_id}_images"
             img_dir.mkdir(parents=True, exist_ok=True)
             for fig in paper.figures:
                 if fig.image_path and fig.image_path.exists():
-                    dest = img_dir / fig.image_path.name
-                    if not dest.exists():
-                        dest.write_bytes(fig.image_path.read_bytes())
-                        logger.debug("Copied image: %s", fig.image_path.name)
+                    src = fig.image_path
+                    # Convert PDF images to PNG (Markdown can't render PDF)
+                    if src.suffix.lower() == ".pdf":
+                        dest = img_dir / (src.stem + ".png")
+                        if not dest.exists():
+                            self._convert_pdf_to_png(src, dest)
+                    else:
+                        dest = img_dir / src.name
+                        if not dest.exists():
+                            dest.write_bytes(src.read_bytes())
+                            logger.debug("Copied image: %s", src.name)
 
         return output_path
+
+    @staticmethod
+    def _convert_pdf_to_png(src: Path, dest: Path) -> None:
+        """Convert a PDF image to PNG using PyMuPDF."""
+        try:
+            import fitz
+
+            doc = fitz.open(str(src))
+            page = doc.load_page(0)  # first page only
+            # Use a reasonable DPI for quality (2x = ~144 DPI)
+            mat = fitz.Matrix(2, 2)
+            pix = page.get_pixmap(matrix=mat)
+            pix.save(str(dest))
+            doc.close()
+            logger.debug("Converted PDF→PNG: %s → %s", src.name, dest.name)
+        except Exception as e:
+            logger.warning("Failed to convert %s to PNG: %s", src.name, e)
+            # Fallback: copy the PDF as-is (won't render in most MD viewers)
+            dest.with_suffix(".pdf").write_bytes(src.read_bytes())
+
+    def _copy_output_to_debug(self, paper: Paper, markdown: str, output_path: Path) -> None:
+        """Copy the final output (markdown + images) into the debug directory."""
+        if not self.debug:
+            return
+
+        dbg_dir = self.debug.base_dir
+        safe_id = paper.arxiv_id.replace("/", "_")
+
+        # Copy markdown
+        debug_md = dbg_dir / f"{safe_id}_summary.md"
+        debug_md.write_text(markdown, encoding="utf-8")
+
+        # Copy images directory if it exists
+        src_img_dir = self.config.output_dir / f"{safe_id}_images"
+        if src_img_dir.exists():
+            dst_img_dir = dbg_dir / f"{safe_id}_images"
+            dst_img_dir.mkdir(parents=True, exist_ok=True)
+            for img_file in src_img_dir.iterdir():
+                dst = dst_img_dir / img_file.name
+                if not dst.exists():
+                    dst.write_bytes(img_file.read_bytes())
+
+        logger.info("Output copied to debug dir: %s", dbg_dir)

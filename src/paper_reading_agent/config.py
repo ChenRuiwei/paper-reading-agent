@@ -32,6 +32,24 @@ CONFIG_FILE = CONFIG_DIR / "config.toml"
 # Vision mode
 # ======================================================================
 
+class Language(enum.Enum):
+    """Output language for summaries."""
+
+    ZH = "zh"
+    EN = "en"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Language | None:
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.lower() == value.lower():
+                    return member
+            # Accept full names
+            aliases = {"chinese": cls.ZH, "english": cls.EN}
+            return aliases.get(value.lower())
+        return None
+
+
 class VisionMode(enum.Enum):
     """How to handle figure / image description."""
 
@@ -258,6 +276,11 @@ class PipelineConfig:
     fetcher: FetcherConfig = field(default_factory=FetcherConfig)
     output_dir: Path = field(default_factory=lambda: Path.cwd() / "output")
     include_images: bool = True
+    language: Language = Language.ZH
+
+    # Debug mode
+    debug: bool = False
+    debug_dir: Path = field(default_factory=lambda: Path.cwd() / "debug")
 
     # ------------------------------------------------------------------
     # Config file I/O
@@ -346,6 +369,12 @@ class PipelineConfig:
                 config.output_dir = Path(pipeline["output_dir"]).expanduser()
             if "include_images" in pipeline:
                 config.include_images = bool(pipeline["include_images"])
+            if "language" in pipeline:
+                config.language = Language(pipeline["language"])
+            if "debug" in pipeline:
+                config.debug = bool(pipeline["debug"])
+            if "debug_dir" in pipeline:
+                config.debug_dir = Path(pipeline["debug_dir"]).expanduser()
 
     @classmethod
     def _apply_env(cls, config: PipelineConfig) -> None:
@@ -404,6 +433,12 @@ class PipelineConfig:
             config.fetcher.cache_dir = Path(env("PRA_CACHE_DIR"))
         if env("PRA_OUTPUT_DIR"):
             config.output_dir = Path(env("PRA_OUTPUT_DIR"))
+        if env("PRA_LANGUAGE"):
+            config.language = Language(env("PRA_LANGUAGE"))
+        if env("PRA_DEBUG"):
+            config.debug = env("PRA_DEBUG").lower() in ("true", "1", "yes")
+        if env("PRA_DEBUG_DIR"):
+            config.debug_dir = Path(env("PRA_DEBUG_DIR"))
 
 
 # ======================================================================
@@ -434,6 +469,8 @@ def _write_toml(path: Path, data: dict) -> None:
         if isinstance(v, Path):
             return _fmt(str(v))
         if isinstance(v, VisionMode):
+            return _fmt(v.value)
+        if isinstance(v, Language):
             return _fmt(v.value)
         return _fmt(str(v))
 
