@@ -23,7 +23,6 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-
 CONFIG_DIR = Path.home() / ".paper_reading_agent"
 CONFIG_FILE = CONFIG_DIR / "config.toml"
 
@@ -89,11 +88,46 @@ class ProviderConfig:
 
 @dataclass
 class MCPConfig:
-    """Configuration for the MCP vision fallback."""
+    """Configuration for the MCP vision fallback.
 
+    Supports two transports:
+      - **http**: JSON-RPC over HTTP to ``server_url`` (legacy)
+      - **stdio**: Launch MCP server as subprocess via ``command`` + ``args``
+
+    For stdio, the MiniMax ``understand_image`` tool is a common choice::
+
+        [mcp]
+        transport = "stdio"
+        command = "uvx"
+        args = ["minimax-coding-plan-mcp", "-y"]
+        tool_name = "understand_image"
+        param_image = "image_source"
+
+        [mcp.env]
+        MINIMAX_API_KEY = "your-key"
+        MINIMAX_API_HOST = "https://api.minimaxi.com"
+    """
+
+    # --- Transport selection ---
+    transport: str = "http"  # "http" or "stdio"
+
+    # --- HTTP transport ---
     server_url: str = ""
+
+    # --- Stdio transport ---
+    command: str = ""  # e.g. "uvx" or "python"
+    args: list[str] = field(default_factory=list)  # e.g. ["minimax-coding-plan-mcp", "-y"]
+    env: dict[str, str] = field(default_factory=dict)  # extra env vars for the subprocess
+
+    # --- Tool invocation ---
     tool_name: str = "describe_image"
     timeout: int = 120
+
+    # --- Parameter mapping ---
+    # Maps logical param names to the MCP tool's actual param names.
+    # For MiniMax ``understand_image``, set param_image="image_source".
+    param_image: str = "image_path"
+    param_prompt: str = "prompt"
 
 
 # ======================================================================
@@ -167,7 +201,8 @@ class LLMConfig:
 
     # Generation parameters
     temperature: float = 0.3
-    max_tokens: int = 4096
+    max_tokens: int = 4096              # default for summary / section / vision
+    final_max_tokens: int = 16384       # FinalAgent outputs a full multi-chapter document
 
     # Concurrency
     max_concurrent_sections: int = 4
@@ -233,6 +268,8 @@ class LLMConfig:
 
     @property
     def has_mcp(self) -> bool:
+        if self.mcp.transport == "stdio":
+            return bool(self.mcp.command)
         return bool(self.mcp.server_url)
 
     @property
@@ -338,7 +375,7 @@ class PipelineConfig:
             for key in (
                 "default_provider", "summary_model", "section_model",
                 "final_model", "vision_model",
-                "temperature", "max_tokens", "max_concurrent_sections",
+                "temperature", "max_tokens", "final_max_tokens", "max_concurrent_sections",
             ):
                 if key in llm:
                     setattr(config.llm, key, llm[key])
@@ -346,11 +383,16 @@ class PipelineConfig:
                 config.llm.vision_mode = VisionMode(llm["vision_mode"])
 
         # MCP
-        mcp = data.get("mcp", {})
+        mcp = llm.get("mcp", {}) if llm else data.get("mcp", {})
         if mcp:
-            for key in ("server_url", "tool_name", "timeout"):
+            for key in ("transport", "server_url", "command", "tool_name", "timeout",
+                        "param_image", "param_prompt"):
                 if key in mcp:
                     setattr(config.llm.mcp, key, mcp[key])
+            if "args" in mcp:
+                config.llm.mcp.args = list(mcp["args"])
+            if "env" in mcp:
+                config.llm.mcp.env = dict(mcp["env"])
 
         # Fetcher
         fetcher = data.get("fetcher", {})
@@ -427,8 +469,20 @@ class PipelineConfig:
             config.llm.mcp.server_url = env("PRA_MCP_SERVER_URL")
         if env("PRA_MCP_TOOL_NAME"):
             config.llm.mcp.tool_name = env("PRA_MCP_TOOL_NAME")
+        if env("PRA_MCP_TRANSPORT"):
+            config.llm.mcp.transport = env("PRA_MCP_TRANSPORT")
+        if env("PRA_MCP_COMMAND"):
+            config.llm.mcp.command = env("PRA_MCP_COMMAND")
+        if env("PRA_MCP_ARGS"):
+            config.llm.mcp.args = env("PRA_MCP_ARGS").split(",")
+        if env("PRA_MCP_PARAM_IMAGE"):
+            config.llm.mcp.param_image = env("PRA_MCP_PARAM_IMAGE")
+        if env("PRA_MCP_PARAM_PROMPT"):
+            config.llm.mcp.param_prompt = env("PRA_MCP_PARAM_PROMPT")
         if env("PRA_MAX_CONCURRENT"):
             config.llm.max_concurrent_sections = int(env("PRA_MAX_CONCURRENT"))
+        if env("PRA_FINAL_MAX_TOKENS"):
+            config.llm.final_max_tokens = int(env("PRA_FINAL_MAX_TOKENS"))
         if env("PRA_CACHE_DIR"):
             config.fetcher.cache_dir = Path(env("PRA_CACHE_DIR"))
         if env("PRA_OUTPUT_DIR"):
@@ -480,6 +534,10 @@ def _write_toml(path: Path, data: dict) -> None:
         for k, v in d.items():
             if isinstance(v, dict):
                 subdicts[k] = v
+            elif isinstance(v, list):
+                # Inline arrays: ["a", "b"]
+                items = ", ".join(_fmt(item) for item in v)
+                scalars[k] = f"[{items}]"
             else:
                 scalars[k] = v
 

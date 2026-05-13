@@ -13,6 +13,7 @@ dependencies = [
     "httpx>=0.25",
     "pymupdf>=1.23",
     "click>=8.0",
+    "mcp>=1.0",
 ]
 
 [project.scripts]

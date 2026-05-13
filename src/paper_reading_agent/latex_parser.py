@@ -14,8 +14,8 @@ logger = logging.getLogger(__name__)
 SECTION_RE = re.compile(
     r"\\(section|subsection|subsubsection)\*?\s*\{", re.MULTILINE
 )
-TITLE_RE = re.compile(r"\\title\*?\s*\{")
-AUTHOR_RE = re.compile(r"\\author\*?\s*\{")
+TITLE_RE = re.compile(r"\\title\*?\s*(?:\[[^\]]*\])?\s*\{")
+AUTHOR_RE = re.compile(r"\\author\*?\s*(?:\[[^\]]*\])?\s*\{")
 # Conference-specific title commands (ICML, NeurIPS, ICLR, etc.)
 CONF_TITLE_RE = re.compile(
     r"\\(?:icmltitle|neuripstitle|NeurIPSTitle|iclrtitle|aaaititle"
@@ -30,7 +30,7 @@ ABSTRACT_RE = re.compile(r"\\begin\{abstract\}")
 FIGURE_BEGIN_RE = re.compile(r"\\begin\{figure\*?\}")
 FIGURE_END_RE = re.compile(r"\\end\{figure\*?\}")
 INCLUDEGRAPHICS_RE = re.compile(
-    r"\\includegraphics\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}"
+    r"\\includegraphics\s*(?:\[([^\]]*)\])?\s*\{([^}]+)\}"
 )
 CAPTION_RE = re.compile(r"\\caption\s*(?:\[[^\]]*\])?\s*\{")
 LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
@@ -132,6 +132,31 @@ def _expand_simple_macros(text: str) -> str:
         text = re.sub(r"\\" + re.escape(name) + r"(?=[^a-zA-Z])", lambda _m: value, text)
 
     return text
+
+
+def _parse_latex_width(width_str: str) -> float | None:
+    """Parse a LaTeX width specification into a percentage (0-100).
+
+    Handles patterns like:
+      - ``0.9\\linewidth``  → 90
+      - ``\\linewidth``      → 100
+      - ``0.45\\textwidth``  → 45
+      - ``\\textwidth``      → 100
+      - ``8cm`` / ``300pt``  → None (absolute units, can't convert reliably)
+    """
+    width_str = width_str.strip()
+    # Match: <number>\linewidth or <number>\textwidth
+    m = re.match(r"^([\d.]+)\s*\\(?:line|text)width$", width_str)
+    if m:
+        return min(float(m.group(1)) * 100, 100)
+    # Match: bare \linewidth or \textwidth (means 100%)
+    if width_str in (r"\linewidth", r"\textwidth", "\\columnwidth", "\\colwidth"):
+        return 100.0
+    # Match: \columnwidth etc. with number
+    m2 = re.match(r"^([\d.]+)\s*\\(?:column|col)width$", width_str)
+    if m2:
+        return min(float(m2.group(1)) * 100, 100)
+    return None
 
 
 def _clean_latex_text(text: str) -> str:
@@ -281,6 +306,29 @@ def _extract_title(text: str) -> str:
     return "Untitled Paper"
 
 
+def _strip_author_markup(text: str) -> str:
+    """Remove author-specific LaTeX markup before name extraction.
+
+    Strips: \\textsuperscript{...}, \\normalsize, \\large, \\footnotesize,
+    \\thanks{...}, \\inst{...}, \\(foot)?notemark, \\quad/\\qquad as delimiters.
+    """
+    # Remove \textsuperscript{...} entirely (affiliation superscripts)
+    text = re.sub(r"\\textsuperscript\s*\{[^}]*\}", "", text)
+    # Remove \thanks{...} (acknowledgement footnotes)
+    text = re.sub(r"\\thanks\s*\{[^}]*\}", "", text)
+    # Remove \inst{...} (institution numbers)
+    text = re.sub(r"\\inst\s*\{[^}]*\}", "", text)
+    # Remove \notemark, \footnotemark, \footnotetext{...}
+    text = re.sub(r"\\(?:foot)?notemark", "", text)
+    text = re.sub(r"\\footnotetext\s*\{[^}]*\}", "", text)
+    # Remove font-size commands that wrap the whole author block
+    for cmd in ("normalsize", "large", "Large", "LARGE", "small", "footnotesize", "tiny"):
+        text = re.sub(r"\\" + cmd + r"\b", "", text)
+    # Treat \quad and \qquad as author delimiters (replace with ANDSEP)
+    text = re.sub(r"\\q?quad\b", lambda _m: " ANDSEP ", text)
+    return text
+
+
 def _extract_authors(text: str) -> list[str]:
     """Extract author names.
 
@@ -292,7 +340,8 @@ def _extract_authors(text: str) -> list[str]:
     match = AUTHOR_RE.search(text)
     if match:
         content, _ = _extract_brace_content(text, match.end() - 1)
-        authors = re.split(r"\\and", content)
+        content = _strip_author_markup(content)
+        authors = re.split(r"\\and|ANDSEP", content)
         result = []
         for a in authors:
             a = _clean_latex_text(a).strip()
@@ -345,11 +394,19 @@ def _extract_figures(text: str, source_dir: Path, section_id: str = "") -> list[
         fig_content = text[fig_start:fig_end_match.start()]
         pos = fig_end_match.end()
 
-        # Extract image path
+        # Extract image path and width
         img_match = INCLUDEGRAPHICS_RE.search(fig_content)
         image_path = None
+        width_percent = None
         if img_match:
-            img_filename = img_match.group(1)
+            img_opts = img_match.group(1) or ""  # options inside [...]
+            img_filename = img_match.group(2)
+
+            # Parse width from options, e.g. width=0.9\linewidth, width=\textwidth
+            width_match = re.search(r"width\s*=\s*([^\s,\]]+)", img_opts)
+            if width_match:
+                width_percent = _parse_latex_width(width_match.group(1))
+
             # Add extension if missing
             if not Path(img_filename).suffix:
                 # Try common image extensions
@@ -394,6 +451,7 @@ def _extract_figures(text: str, source_dir: Path, section_id: str = "") -> list[
                 caption=caption,
                 image_path=image_path,
                 section_id=section_id,
+                width_percent=width_percent,
             )
         )
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 from .config import Language, VisionMode
 from .llm import LLMClient
@@ -104,7 +103,7 @@ assemble a coherent, well-structured markdown document from:
 
 1. An overall paper summary
 2. Individual section summaries
-3. Figure descriptions with image file paths
+3. Figure descriptions with image file paths and display widths
 
 Your output should be a complete, self-contained markdown document that \
 presents the paper's content in a clear, readable format. Requirements:
@@ -113,9 +112,10 @@ presents the paper's content in a clear, readable format. Requirements:
 - Include the overall summary
 - Present each section's summary with appropriate heading levels
 - **Insert figure images** at the most relevant location in the document using \
-markdown image syntax: `![caption](image_path)`. Each figure has an associated \
-image file path — use it directly. Place the image near the paragraph that \
-discusses the figure, not in a separate section at the end.
+HTML img tags: `<img src="image_path" alt="caption" width="N%">`. Each figure \
+has an associated image file path and a suggested width percentage — use them. \
+Place the image near the paragraph that discusses the figure, not in a separate \
+section at the end. If no width is provided, omit the width attribute.
 - Use proper markdown formatting (headers, lists, emphasis, etc.)
 - Add a brief "Key Takeaways" section at the end
 - Do NOT fabricate content that is not supported by the provided summaries
@@ -230,16 +230,17 @@ FINAL_SYSTEM_PROMPT_ZH = """\
 
 1. 论文整体摘要
 2. 各章节摘要
-3. 图表描述及图片文件路径
+3. 图表描述、图片文件路径及显示宽度
 
 你的输出应是一份完整、自包含的 Markdown 文档，以清晰、可读的格式呈现论文内容。要求：
 
 - 以标题、作者和摘要开头
 - 包含整体摘要
 - 使用适当的标题层级呈现各章节摘要
-- **插入图表图片**：在文档中最相关的位置使用 Markdown 图片语法 \
-`![说明](图片路径)` 插入图片。每个图表都有关联的图片文件路径——请直接使用。\
-将图片放在讨论该图表的段落附近，而不是集中在末尾。
+- **插入图表图片**：在文档中最相关的位置使用 HTML img 标签 \
+`<img src="图片路径" alt="说明" width="N%">` 插入图片。每个图表都有关联的 \
+图片文件路径和建议宽度百分比——请直接使用。将图片放在讨论该图表的段落附近，\
+而不是集中在末尾。如果没有提供宽度，则省略 width 属性。
 - 使用规范的 Markdown 格式（标题、列表、强调等）
 - 在末尾添加简短的"核心要点"部分
 - 不得编造摘要中未提供的内容
@@ -419,10 +420,13 @@ class VisionAgent:
 class FinalAgent:
     """Assembles the final markdown document."""
 
-    def __init__(self, llm: LLMClient, model_ref: str, language: Language = Language.ZH) -> None:
+    def __init__(self, llm: LLMClient, model_ref: str,
+                 language: Language = Language.ZH,
+                 max_tokens: int | None = None) -> None:
         self.llm = llm
         self.model_ref = model_ref
         self.language = language
+        self.max_tokens = max_tokens
 
     async def run(self, paper: Paper, image_map: dict | None = None) -> str:
         sys_prompt, user_template = _prompts(self.language)["final"]
@@ -444,11 +448,13 @@ class FinalAgent:
             desc = fig.description or "[No description available]"
             caption = fig.caption or "No caption"
             img_path = image_map.get(fig.id) if image_map else None
+            width_info = f"- Width: {fig.width_percent:.0f}%" if fig.width_percent else ""
             if img_path:
                 fig_parts.append(
                     f"**Figure {fig.id}**\n"
                     f"- Caption: {caption}\n"
                     f"- Image path: `{img_path}`\n"
+                    f"{width_info}\n"
                     f"- Description: {desc}"
                 )
             else:
@@ -471,6 +477,7 @@ class FinalAgent:
         markdown = await self.llm.complete(
             sys_prompt, user_msg, self.model_ref,
             debug_label="06_final",
+            max_tokens=self.max_tokens,
         )
         logger.info("Final document assembled: %d chars", len(markdown))
         return markdown

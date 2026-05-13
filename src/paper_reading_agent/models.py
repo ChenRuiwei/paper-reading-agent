@@ -15,6 +15,7 @@ class Figure:
     image_path: Path | None  # local path to the image file (None if not extractable)
     section_id: str = ""  # ID of the section containing this figure
     description: str | None = None  # filled by vision model
+    width_percent: float | None = None  # display width as % of container, from \includegraphics[width=...]
 
 
 @dataclass

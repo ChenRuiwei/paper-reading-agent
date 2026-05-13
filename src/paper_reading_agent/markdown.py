@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .llm import _strip_thinking
 from .models import Paper
-
-
-_THINK_OPEN = "\u0606"
-_THINK_CLOSE = "\u0606"
 
 
 def generate_markdown(paper: Paper, raw_markdown: str) -> str:
@@ -26,9 +23,9 @@ def generate_markdown(paper: Paper, raw_markdown: str) -> str:
     """
     markdown = raw_markdown
 
-    # Add metadata header
-    header = _build_header(paper)
-    markdown = header + markdown
+    # # Add metadata header
+    # header = _build_header(paper)
+    # markdown = header + markdown
 
     # Clean up formatting artifacts
     markdown = _clean_markdown(markdown)
@@ -49,10 +46,9 @@ def _build_header(paper: Paper) -> str:
 
 def _clean_markdown(markdown: str) -> str:
     """Clean up common artifacts in the generated markdown."""
-    # Strip LLM chain-of-thought tags (e.g. DeepSeek thinking tokens)
-    if _THINK_OPEN in markdown:
-        pattern = re.escape(_THINK_OPEN) + r"[\s\S]*?" + re.escape(_THINK_CLOSE)
-        markdown = re.sub(pattern, "", markdown)
+    # Strip any remaining thinking tags (defence in depth — already
+    # stripped at LLMClient level, but catch anything that leaks through)
+    markdown = _strip_thinking(markdown)
 
     # Remove duplicate blank lines (more than 2 consecutive)
     markdown = re.sub(r"\n{3,}", "\n\n", markdown)

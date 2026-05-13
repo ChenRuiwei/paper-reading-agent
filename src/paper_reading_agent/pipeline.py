@@ -12,7 +12,7 @@ from .config import PipelineConfig, VisionMode
 from .debug import DebugLogger
 from .fetcher import ArxivFetcher, FetchResult
 from .latex_parser import parse_latex
-from .llm import LLMClient
+from .llm import LLMClient, MCPVisionClient
 from .markdown import generate_markdown
 from .models import Paper, PipelineResult
 from .pdf_extractor import extract_from_pdf
@@ -62,7 +62,11 @@ class Pipeline:
         self._summary_agent = SummaryAgent(self._llm, model_ref=llm_cfg.summary_model, language=self.config.language)
         self._section_agent = SectionAgent(self._llm, model_ref=llm_cfg.section_model, language=self.config.language)
         self._vision_agent = VisionAgent(self._llm, vision_mode=self.effective_vision_mode, language=self.config.language)
-        self._final_agent = FinalAgent(self._llm, model_ref=llm_cfg.final_model, language=self.config.language)
+        self._final_agent = FinalAgent(
+            self._llm, model_ref=llm_cfg.final_model,
+            language=self.config.language,
+            max_tokens=llm_cfg.final_max_tokens,
+        )
 
     async def run(self, arxiv_id: str) -> PipelineResult:
         pipeline_start = time.monotonic()
@@ -173,14 +177,22 @@ class Pipeline:
             else:
                 logger.info("Vision mode: skip — captions only.")
         elif effective == VisionMode.MCP and configured == VisionMode.API:
+            mcp = self.config.llm.mcp
+            transport_info = (f"stdio: {mcp.command} {' '.join(mcp.args)}"
+                              if mcp.transport == "stdio" else mcp.server_url)
             logger.warning(
-                "⚠ No vision provider configured. Fell back to MCP at %s.",
-                self.config.llm.mcp.server_url,
+                "⚠ No vision provider configured. Fell back to MCP (%s).",
+                transport_info,
             )
         elif effective == VisionMode.API and configured == VisionMode.MCP:
             logger.warning("⚠ No MCP server configured. Fell back to vision API.")
         else:
-            logger.info("Vision mode: %s", effective.value)
+            mcp = self.config.llm.mcp
+            if effective == VisionMode.MCP and mcp.transport == "stdio":
+                logger.info("Vision mode: MCP (stdio: %s %s, tool=%s)",
+                            mcp.command, " ".join(mcp.args), mcp.tool_name)
+            else:
+                logger.info("Vision mode: %s", effective.value)
 
     # ------------------------------------------------------------------
     # Paper parsing (with debug cache fast-path)
@@ -218,8 +230,25 @@ class Pipeline:
             logger.info("Skipped image description (%d figures, captions only)", len(paper.figures))
             return
 
+        # If MCP mode, open an MCPVisionClient session for the duration of
+        # figure description (keeps the subprocess alive across all calls).
+        if self.effective_vision_mode == VisionMode.MCP:
+            async with MCPVisionClient(self.config.llm.mcp, debug=self.debug) as mcp_client:
+                assert self._llm is not None
+                self._llm.set_mcp_client(mcp_client)
+                try:
+                    await self._run_vision_tasks(paper)
+                finally:
+                    self._llm.set_mcp_client(None)
+        else:
+            await self._run_vision_tasks(paper)
+
+    async def _run_vision_tasks(self, paper: Paper) -> None:
+        """Launch vision description tasks for all figures with accessible images."""
+        self._convert_pdf_figures(paper)
+
         tasks = []
-        task_figures: list[Figure] = []
+        task_figures = []
 
         for fig in paper.figures:
             if fig.image_path and fig.image_path.exists():
@@ -268,15 +297,13 @@ class Pipeline:
     # ------------------------------------------------------------------
 
     def _build_image_map(self, paper: Paper) -> dict[str, Path]:
-        """Build figure_id -> relative output path mapping.
-
-        PDF images are mapped to .png since they will be converted in _save_output.
-        """
+        """Build figure_id -> relative output path mapping."""
         safe_id = paper.arxiv_id.replace("/", "_")
         image_map: dict[str, Path] = {}
         for fig in paper.figures:
             if fig.image_path and fig.image_path.exists():
                 img_name = fig.image_path.name
+                # PDF images are already converted to PNG by _convert_pdf_figures()
                 if fig.image_path.suffix.lower() == ".pdf":
                     img_name = fig.image_path.stem + ".png"
                 rel_path = Path(f"{safe_id}_images") / img_name
@@ -314,6 +341,26 @@ class Pipeline:
                             logger.debug("Copied image: %s", src.name)
 
         return output_path
+
+    @staticmethod
+    def _convert_pdf_figures(paper: Paper) -> None:
+        """Convert any PDF figure images to PNG in-place (next to the original).
+
+        Many vision tools (MCP or API) cannot render PDF images, so we convert
+        them before the vision step.  The converted PNG is placed alongside the
+        original PDF and ``fig.image_path`` is updated to point at the PNG.
+        This also benefits the final output step which already prefers PNG.
+        """
+        for fig in paper.figures:
+            if fig.image_path and fig.image_path.exists() and fig.image_path.suffix.lower() == ".pdf":
+                png_path = fig.image_path.with_suffix(".png")
+                if not png_path.exists():
+                    Pipeline._convert_pdf_to_png(fig.image_path, png_path)
+                if png_path.exists():
+                    fig.image_path = png_path
+                    logger.debug("Converted figure %s: PDF → PNG (%s)", fig.id, png_path.name)
+                else:
+                    logger.warning("Failed to convert figure %s from PDF; vision may fail", fig.id)
 
     @staticmethod
     def _convert_pdf_to_png(src: Path, dest: Path) -> None:

@@ -44,6 +44,13 @@ def main(verbose: bool) -> None:
 @click.option("--vision-model", default=None, help="Model for image description")
 @click.option("--vision-mode", type=click.Choice(["api", "mcp", "skip"], case_sensitive=False),
               default=None, help="Vision mode: api | mcp | skip")
+@click.option("--mcp-command", default=None, help="MCP server command (e.g. uvx)")
+@click.option("--mcp-args", default=None,
+              help="MCP server args, comma-separated (e.g. minimax-coding-plan-mcp,-y)")
+@click.option("--mcp-tool", default=None,
+              help="MCP tool name for image description (e.g. understand_image)")
+@click.option("--mcp-param-image", default=None,
+              help="MCP tool param name for image path (default: image_path)")
 @click.option("--no-latex", is_flag=True, help="Skip LaTeX, use PDF")
 @click.option("--no-images", is_flag=True, help="Don't include images in output")
 @click.option("--lang", type=click.Choice(["zh", "en"], case_sensitive=False),
@@ -60,6 +67,10 @@ def read(
     final_model: str | None,
     vision_model: str | None,
     vision_mode: str | None,
+    mcp_command: str | None,
+    mcp_args: str | None,
+    mcp_tool: str | None,
+    mcp_param_image: str | None,
     no_latex: bool,
     no_images: bool,
     lang: str | None,
@@ -82,6 +93,15 @@ def read(
         config.llm.vision_model = vision_model
     if vision_mode:
         config.llm.vision_mode = VisionMode(vision_mode)
+    if mcp_command:
+        config.llm.mcp.transport = "stdio"
+        config.llm.mcp.command = mcp_command
+    if mcp_args:
+        config.llm.mcp.args = mcp_args.split(",")
+    if mcp_tool:
+        config.llm.mcp.tool_name = mcp_tool
+    if mcp_param_image:
+        config.llm.mcp.param_image = mcp_param_image
     if no_latex:
         config.fetcher.prefer_latex = False
     if no_images:
@@ -278,6 +298,7 @@ _KEY_MAP: dict[str, tuple[str, str]] = {
     "vision_mode":       ("llm", "vision_mode"),
     "temperature":       ("llm", "temperature"),
     "max_tokens":        ("llm", "max_tokens"),
+    "final_max_tokens":  ("llm", "final_max_tokens"),
     "max_concurrent":    ("llm", "max_concurrent_sections"),
     "mcp_server_url":    ("mcp", "server_url"),
     "mcp_tool_name":     ("mcp", "tool_name"),

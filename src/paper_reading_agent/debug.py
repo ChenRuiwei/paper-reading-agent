@@ -26,7 +26,7 @@ import json
 import logging
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from .models import Paper
@@ -247,6 +247,7 @@ def _paper_to_dict(paper: Paper) -> dict:
                         "image_path": str(f.image_path) if f.image_path else None,
                         "section_id": f.section_id,
                         "description": f.description,
+                        "width_percent": f.width_percent,
                     }
                     for f in s.figures
                 ],
@@ -259,6 +260,7 @@ def _paper_to_dict(paper: Paper) -> dict:
                 "caption": f.caption,
                 "image_path": str(f.image_path) if f.image_path else None,
                 "section_id": f.section_id,
+                "width_percent": f.width_percent,
                 "description": f.description,
             }
             for f in paper.figures
@@ -276,6 +278,7 @@ def _dict_to_paper(data: dict) -> Paper:
             image_path=Path(f["image_path"]) if f.get("image_path") else None,
             section_id=f.get("section_id", ""),
             description=f.get("description"),
+            width_percent=f.get("width_percent"),
         )
 
     sections = [
